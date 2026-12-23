@@ -17,17 +17,17 @@ for my $i (1 .. $rounds) {
     my @lines = map { one(@break)->(one(@right)) } 1 .. 1 + int(rand 2);
     push @lines, '!' . one(@right) if rand() < .2;
     put('.gitignore', join('', map { "$_\n" } @lines)); put($path, 'x');
-    my $git = system('git', 'check-ignore', '-q', $path) >> 8;
+    my $git = ignored($path);
     my ($out, $exit) = ask($path);
     if ($exit != $git) { $wrong++; diag("git says $git, whyignored $exit\nrules: @lines\npath: $path\n$out") }
     if ($out =~ /^  \.gitignore line (\d+) was probably.*?^    better  (.*?)\n/ms) {
         $lines[$1 - 1] = $2; put('.gitignore', join('', map { "$_\n" } @lines));
-        if (system('git', 'check-ignore', '-q', $path)) { $wrong++; diag("this fix does not work: $2 for $path") } else { $fixed++ }
+        if (ignored($path)) { $wrong++; diag("this fix does not work: $2 for $path") } else { $fixed++ }
     }
     elsif ($exit == 1 && $out !~ /brings it back/) { $missed++; diag("no idea about: " . join(' | ', @lines) . " for $path") }
     if ($out =~ /at the end of \S+:\n\n((?:    .*\n)+)/) {
         (my $l = $1) =~ s/^    //mg; put('.gitignore', join('', map { "$_\n" } @lines) . $l);
-        if ((system('git', 'check-ignore', '-q', $path) >> 8) != 1) { $wrong++; diag("this exception does not work for $path:\n$l") }
+        if (!ignored($path)) { $wrong++; diag("this exception does not work for $path:\n$l") }
     }
     chdir $start;
 }

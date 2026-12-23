@@ -12,6 +12,13 @@ sub get { my ($f) = @_; open my $h, '<', $f or die "$f: $!"; binmode $h; local $
 sub g { system('git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', @_) == 0 or die "git @_" }
 sub ask { open my $p, '-|', $^X, $tool, @_ or die; local $/; my $t = <$p>; close $p; return (defined $t ? $t : '', $? >> 8) }
 
+# 0 ignored, 1 not. The tool uses "git check-ignore", so this asks in another way.
+# (Before git 2.26 the exit code of check-ignore is also wrong for rules with a !.)
+sub ignored {
+    open my $p, '-|', 'git', '--literal-pathspecs', 'ls-files', '-o', '--exclude-standard', '--', $_[0] or die;
+    local $/; my $t = <$p>; close $p;
+    return defined $t && $t ne '' ? 1 : 0;
+}
 sub check_cases {
 for my $c (@_) {
     my ($name, $rules, $files, $path, $code, $want) = @$c;
@@ -24,12 +31,12 @@ for my $c (@_) {
     if ($out =~ /^  (\S*\.gitignore) line (\d+) was probably.*?^    better  (.*?)\n/ms) {
         my ($f, $n, $better) = ($1, $2, $3);
         my @l = split /\n/, get($f); $l[$n - 1] = $better; put($f, join("\n", @l) . "\n");
-        is(system('git', 'check-ignore', '-q', $path), 0, "$name: git agrees with \"$better\"");
+        is(ignored($path), 0, "$name: git agrees with \"$better\"");
     }
     if ($out =~ /at the end of (\S+):\n\n((?:    .*\n)+)/) {
         my ($f, $lines) = ($1, $2); $lines =~ s/^    //mg;
         put($f, get($f) . $lines);
-        is(system('git', 'check-ignore', '-q', $path) >> 8, 1, "$name: git agrees with the exception");
+        is(ignored($path), 1, "$name: git agrees with the exception");
     }
     chdir $start;
 }

@@ -50,7 +50,7 @@ It names the file and line of the rule, also from `.git/info/exclude` and your o
 
 It does not have its own idea of how ignore rules work. It copies your rules into an empty temporary repository, puts the better line in, and asks your git. A line is only proposed if git then ignores the file.
 
-The tests also make up random repositories with random mistakes, and compare every answer with `git check-ignore`. They run on Linux, macOS and Windows, and with Perl 5.10.
+The tests also make up random repositories with random mistakes, and compare every answer with what git really does. They run on Linux, macOS and Windows, and with Perl 5.10 and git 2.20.
 
 `git check-ignore -v` is part of git and also names the rule that matches. It says nothing if none does, and that is when you need help.
 
