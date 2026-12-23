@@ -1,0 +1,466 @@
+#!/usr/bin/env perl
+# git-whyignored: says why git ignores a file, or why it does not.
+# https://github.com/z00mggwp/whyignored                       MIT License
+use strict;
+use warnings;
+use Cwd qw(getcwd abs_path);
+use Encode ();
+use File::Basename qw(dirname basename);
+use File::Path qw(make_path);
+use File::Temp qw(tempdir);
+
+our $VERSION = '0.1.0';
+my $HOME_DIR = getcwd();
+my ($TOP, $SIM, $CASE, $ROUND) = ('', '', 'false', 0);
+my $COLOUR = -t STDOUT && !defined $ENV{NO_COLOR};
+
+sub paint { my ($code, $text) = @_; $COLOUR ? "\e[${code}m$text\e[0m" : $text }
+sub bold { paint('1', $_[0]) }
+sub red  { paint('1;31', $_[0]) }
+sub good { paint('1;32', $_[0]) }
+sub code { paint('36', $_[0]) }
+sub fail { print STDERR "whyignored: $_[0]\n"; exit 2 }
+
+# ---- running git --------------------------------------------------------
+
+# Runs git in a folder. Returns its output and exit code. Nothing goes through a shell.
+sub git {
+    my ($dir, $stdin, @args) = @_;
+    my $back = getcwd();
+    chdir $dir or fail("cannot open $dir: $!");
+    my ($in, $err) = (File::Temp->new, File::Temp->new);
+    binmode $in;
+    print {$in} $stdin if defined $stdin;
+    close $in;
+    open my $old_in, '<&', \*STDIN;
+    open my $old_err, '>&', \*STDERR;
+    open STDIN, '<', $in->filename or fail("cannot read a temporary file: $!");
+    open STDERR, '>', $err->filename;
+    my $ok = open my $out, '-|', 'git', @args;
+    my $text = '';
+    if ($ok) { binmode $out; local $/; $text = <$out>; close $out; $text = '' unless defined $text }
+    my $exit = $ok ? $? >> 8 : 127;
+    open STDIN, '<&', $old_in if $old_in;
+    open STDERR, '>&', $old_err;
+    chdir $back;
+    fail('git was not found. Is it installed and in your PATH?') unless $ok;
+    return wantarray ? ($text, $exit, slurp($err->filename)) : $text;
+}
+
+sub line { my $t = git(@_); $t =~ s/\r?\n\z//; $t }
+
+sub slurp {
+    my ($file) = @_;
+    open my $h, '<', $file or return '';
+    binmode $h; local $/;
+    my $t = <$h>;
+    return defined $t ? $t : '';
+}
+
+sub spew {
+    my ($file, $text) = @_;
+    make_path(dirname($file));
+    open my $h, '>', $file or fail("cannot write $file: $!");
+    binmode $h; print {$h} $text; close $h;
+}
+
+# ---- where rules come from ----------------------------------------------
+
+# UTF-16 is what "echo x > .gitignore" writes in Windows PowerShell. Git cannot read it.
+sub decoded {
+    my ($raw) = @_;
+    my $enc = $raw =~ /\A\xFF\xFE/ ? 'UTF-16' : $raw =~ /\A\xFE\xFF/ ? 'UTF-16' : '';
+    return unless $enc;
+    my $t = eval { Encode::encode('UTF-8', Encode::decode($enc, $raw)) };
+    return $t;
+}
+
+sub rules {
+    my ($text) = @_;
+    $text =~ s/\A\xEF\xBB\xBF//;
+    return map { s/\r\z//; $_ } split /\n/, $text;
+}
+
+# All files whose rules count for a path, weakest first.
+sub sources {
+    my ($path) = @_;
+    my @out;
+    my $global = line($TOP, undef, 'config', '--type=path', '--get', 'core.excludesFile');
+    if ($global eq '') {
+        my $base = $ENV{XDG_CONFIG_HOME} || (($ENV{HOME} || '') . '/.config');
+        $global = "$base/git/ignore";
+    }
+    $global = "$TOP/$global" unless $global =~ m{^(?:/|[A-Za-z]:)};
+    push @out, { file => $global, show => $global, base => '', kind => 'shared' } if -f $global;
+    my $info = line($TOP, undef, 'rev-parse', '--git-path', 'info/exclude');
+    $info = "$TOP/$info" unless $info =~ m{^(?:/|[A-Za-z]:)};
+    push @out, { file => $info, show => '.git/info/exclude', base => '', kind => 'shared' } if -f $info;
+    my @parts = split m{/}, $path; pop @parts;
+    my $base = '';
+    for my $p ('', @parts) {
+        $base .= "$p/" if $p ne '';
+        push @out, { file => "$TOP/$base.gitignore", show => "$base.gitignore", base => $base, kind => 'tree' } if -f "$TOP/$base.gitignore";
+    }
+    $_->{raw} = slurp($_->{file}) for @out;
+    return @out;
+}
+
+# ---- asking the real git, in a temporary repository ------------------------
+
+# Puts only these rule files and an empty copy of the path into a new repository,
+# and asks git about it. So every answer and every proposed fix is git's own.
+sub ask {
+    my ($path, $is_dir, @src) = @_;
+    $SIM ||= tempdir('whyignored-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+    my $root = $SIM . '/' . ++$ROUND;     # a new one each time, so nothing has to be cleared
+    make_path("$root/.git/objects", "$root/.git/refs");      # all that git needs, and faster than "git init"
+    spew("$root/.git/HEAD", "ref: refs/heads/main\n");
+    make_path($is_dir ? "$root/$path" : dirname("$root/$path"));
+    spew("$root/$path", '') unless $is_dir;
+    my (@map, $shared);
+    $shared = '';
+    for my $s (@src) {
+        if ($s->{kind} eq 'shared') {
+            my @l = rules($s->{raw});
+            push @map, map { [$s, $_] } 1 .. @l;
+            $shared .= join('', map { "$_\n" } @l);
+        }
+        else { spew("$root/$s->{base}.gitignore", $s->{raw}) }
+    }
+    spew("$root/.git/info/exclude", $shared);
+    my ($out, $exit, $err) = git($root, "$path\0", '-c', "core.ignorecase=$CASE", '-c', 'core.excludesFile=',
+        'check-ignore', '-v', '-z', '--no-index', '--stdin');
+    return { error => $err } if $exit > 1;
+    my ($file, $no, $rule) = split /\0/, $out;
+    return unless defined $rule && $rule ne '';
+    my ($from, $at) = $file =~ m{info/exclude$} ? @{ $map[$no - 1] } : ((grep { $_->{kind} eq 'tree' && $_->{show} eq $file } @src)[0], $no);
+    return { src => $from, line => $at, rule => $rule, ignored => $rule !~ /^!/ };
+}
+
+# ---- what people write, and what they meant --------------------------------
+
+# [what is wrong, the rule that was probably meant]. Only guesses: git decides below which one is right.
+sub guesses {
+    my ($rule, $path, $is_dir, $is_link) = @_;
+    my @out;
+    my $r = $rule;
+    my $why = '';
+    my $clean = sub { my ($new, $text) = @_; return if $new eq $r || $new eq ''; $r = $new; $why .= ($why ? "\n  " : '') . $text; push @out, [$why, $r] };
+    my $t;
+    if ($r =~ /\\\.|\.\*|\A\^|\$\z/) {
+        ($t = $r) =~ s/\A\^//; $t =~ s/\$\z//; $t =~ s/\.\*/*/g; $t =~ s/\\\././g;
+        push @out, ['This is a regular expression, but git wants simple patterns.', $t] if $t ne $r && $t ne '';
+    }
+    ($t = $r) =~ s/(?<=\S)\s+#.*\z//; $clean->($t, 'A comment needs its own line. Here git takes the # as part of the name.');
+    ($t = $r) =~ s/\A\s+//;              $clean->($t, 'The line starts with a space, and git takes it as part of the name.');
+    ($t = $r) =~ s/[ \t]+\z//;           $clean->($t, 'There is a tab at the end of the line, and git takes it as part of the name.') if $r =~ /\t[ \t]*\z/;
+    ($t = $r) =~ s/\A(["'])(.*)\1\z/$2/; $clean->($t, 'Quotes are not removed, git takes them as part of the name.');
+    if ($r =~ /\\[^\\#!* ?\[\]]/ || $r =~ /\\\z/) { ($t = $r) =~ tr{\\}{/}; $clean->($t, 'Folders are separated with / here, also on Windows. A \\ means something else.') }
+    ($t = $r) =~ s{\A\./}{/};            $clean->($t, 'Rules cannot start with "./".');
+    for my $abs ($TOP, scalar abs_path($TOP)) {
+        (my $win = $abs) =~ s{\A/([a-z])/}{\U$1:/};
+        for my $p ($abs, $win) { if (lc(substr($r, 0, length $p)) eq lc $p) { $clean->(substr($r, length $p), 'Rules start at the folder of the .gitignore, not at the top of the disk.'); last } }
+    }
+    my $more = sub { my ($new, $text) = @_; push @out, [($why ? "$why\n  " : '') . $text, $new] if $new ne $r && $new ne '' };
+    my $repo = basename($TOP);
+    $more->("/$1", "Rules start inside the repository, so its own name \"$repo\" does not belong into it.") if $r =~ m{\A/?\Q$repo\E/(.+)\z}i;
+    if ($r =~ m{\A(.+?)/+\z} && !$is_dir) {
+        my $n = $1;
+        $more->($n, $is_link ? 'The / at the end means "only folders". This is a link, and for git a link is not a folder.' : 'The / at the end means "only folders", but this is a file.');
+    }
+    if ($r =~ m{\A/(.+)\z}) { $more->("**/$1", 'The / at the start means "only right here", not in folders below.') }
+    elsif ($r =~ m{/.}) { $more->("**/$r", 'A rule with a / in the middle only counts from the folder of the .gitignore, not in folders below.') unless $r =~ m{\A\*\*/} }
+    if ($r =~ m{\A(.*[^*/])/(\*[^*/][^/]*)\z}) { $more->("$1/**/$2", 'A * does not reach into the folders below. For that you need **.') }
+    if ($r =~ /\A(.*)\{([^{}]*,[^{}]*)\}(.*)\z/) { my ($a, $m, $z) = ($1, $2, $3); $more->("$a$_$z", 'Lists in { } do not work here. Each one needs its own line.') for split /\s*,\s*/, $m }
+    if ($r =~ /\A[^\s,]+(?:\s*,\s*|\s+)[^\s,].*\z/ && $r !~ /[{}\\]/) { $more->($_, 'Only one rule fits on a line.') for split /[\s,]+/, $r }
+    if ($r =~ /\A\.[A-Za-z0-9]+\z/) { $more->("*$r", "This only means a file that is called \"$r\". For all files that end like this it needs a *.") }
+    if ($CASE ne 'true') {
+        my %real = map { lc($_) => $_ } split m{/}, $path;
+        $t = join '/', map { exists $real{lc $_} ? $real{lc $_} : $_ } split m{/}, $r, -1;
+        my ($ext) = $path =~ /(\.[^.\/]+)\z/;
+        $t =~ s/\Q$ext\E\z/$ext/i if defined $ext;
+        $more->($t, 'Capital and small letters are different here.');
+    }
+    return @out;
+}
+
+# Looks for a line that would have ignored the path if it had been written right.
+sub nearly {
+    my ($path, $is_dir, $is_link, @src) = @_;
+    my $inside = sub { my ($s) = @_; substr($path, length $s->{base}) };
+    # A whole file that git cannot read, or does not look at
+    for my $s (@src) {
+        my $t = decoded($s->{raw}) // next;
+        my $got = ask($path, $is_dir, map { $_ == $s ? { %$s, raw => $t } : $_ } @src);
+        return { file => $s, encoding => 1, rule => $got->{rule}, line => $got->{line} } if $got && $got->{ignored};
+    }
+    my @wrong = map { [$_, ''] } grep { -f "$TOP/$_" } '.gitignore.txt', 'gitignore', 'gitignore.txt', '.git/.gitignore', '.gitignores', '.git-ignore';
+    if (!-f "$TOP/.gitignore" || $CASE ne 'true') { opendir(my $d, $TOP); push @wrong, map { [$_, ''] } grep { lc $_ eq '.gitignore' && $_ ne '.gitignore' } readdir $d }
+    for my $w (@wrong) {
+        my $raw = slurp("$TOP/$w->[0]"); $raw = decoded($raw) // $raw;
+        my $got = ask($path, $is_dir, { kind => 'tree', base => '', show => '.gitignore', raw => $raw });
+        return { misnamed => $w->[0], rule => $got->{rule}, line => $got->{line} } if $got && $got->{ignored};
+    }
+    # Single lines. All guesses go into one question, and git names the one that matches.
+    for my $s (reverse @src) {
+        my @l = rules($s->{raw});
+        my (@g, %seen);
+        for my $i (0 .. $#l) {
+            next if $l[$i] =~ /\A(?:#|!|\s*\z)/;
+            push @g, map { [$i, @$_] } grep { !$seen{"$i $_->[1]"}++ } guesses($l[$i], $path, $is_dir, $is_link);
+        }
+        @g = reverse @g;                  # the last match wins, so the simplest guess goes last
+        my $tries = 0;
+        while (@g && $tries++ < 6) {
+            my $got = ask($inside->($s), $is_dir, { kind => 'tree', base => '', show => '.gitignore', raw => join('', map { "$_->[2]\n" } @g) }) or last;
+            last if $got->{error};
+            my $pick = splice @g, $got->{line} - 1, 1;
+            next unless $got->{ignored};
+            my ($i, $why, $new) = @$pick;
+            my @fixed = @l; $fixed[$i] = $new;
+            my $check = ask($path, $is_dir, map { $_ == $s ? { %$s, raw => join('', map { "$_\n" } @fixed) } : $_ } @src);
+            next unless $check && $check->{ignored};
+            return { file => $s, line => $i + 1, old => $l[$i], new => $new, why => $why };
+        }
+    }
+    return;
+}
+
+# The lines that bring one file back although a folder above it is ignored
+sub rescue {
+    my ($path, $is_dir, $hit, @src) = @_;
+    my ($s) = $hit->{src}{kind} eq 'tree' ? $hit->{src} : grep { $_->{show} eq '.gitignore' } @src;
+    $s ||= { kind => 'tree', base => '', show => '.gitignore', raw => '' };
+    my $rel = substr $path, length $s->{base};
+    (my $quoted = $rel) =~ s/([\\*?\[\]])/\\$1/g;
+    $quoted =~ s/( +)\z/'\\ ' x length $1/e;
+    my @parts = split m{/}, $quoted;
+    my $last = pop @parts;
+    my $at = '';
+    my @lines;
+    for my $p (@parts) {
+        $at .= "/$p";
+        my $real = $at; $real =~ s/\\(.)/$1/g;
+        my $above = ask($s->{base} . substr($real, 1), 1, @src);
+        next unless @lines || ($above && $above->{ignored});
+        push @lines, "!$at/", "$at/*";
+    }
+    push @lines, "!$at/$last" . ($is_dir ? '/' : '');
+    my $text = $s->{raw}; $text .= "\n" if $text ne '' && $text !~ /\n\z/;
+    my $new = { %$s, raw => $text . join('', map { "$_\n" } @lines) };
+    my $got = ask($path, $is_dir, (grep { $_->{show} ne $s->{show} } @src), $new);
+    return if $got && ($got->{ignored} || $got->{error});
+    return { file => $s->{show}, lines => \@lines };
+}
+
+# ---- one path ----------------------------------------------------------------
+
+sub quoted { my ($p) = @_; $p =~ m{\A[\w./@%+,:-]+\z} ? $p : do { (my $q = $p) =~ s/'/'\\''/g; "'$q'" } }
+sub visible { my ($t) = @_; $t =~ s/\t/<tab>/g; $t =~ s/\A( +)/'<space>' x length $1/e; $t =~ s/( +)\z/'<space>' x length $1/e; $t }
+sub at { my ($s, $n) = @_; bold((ref $s ? $s->{show} : $s) . ($n ? " line $n" : '')) }
+
+sub explain {
+    my ($path) = @_;                      # from the top of the repository, without a / at the end
+    my $full = "$TOP/$path";
+    my $is_link = -l $full;
+    my $is_dir = !$is_link && -d $full;
+    my $shown = $path . ($is_dir ? '/' : '');
+    my @src = sources($path);
+    my $hit = ask($path, $is_dir, @src);
+    if ($hit && $hit->{error}) { print red('cannot tell'), "  $shown\n  $hit->{error}"; return 2 }
+    my @tracked = split /\0/, git($TOP, undef, '--literal-pathspecs', 'ls-files', '-z', '--', $path);
+    my $n = @tracked;
+    my $ignored = $hit && $hit->{ignored};
+
+    if ($n && $ignored) {
+        print red('NOT IGNORED'), "  $shown\n\n";
+        print '  The rule is right: ', at($hit->{src}, $hit->{line}), ' says ', code($hit->{rule}), ".\n";
+        print $is_dir ? "  But git already tracks " . ($n == 1 ? 'a file' : "$n files") . " in it, and rules only count for files it does not track yet.\n"
+            : "  But git already tracks this file, and rules only count for files it does not track yet.\n";
+        print "\n  Tell git to let go. The files stay on your disk:\n\n    ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted($path)), "\n";
+        my (undef, $no_head) = git($TOP, undef, 'cat-file', '-e', "HEAD:$path");
+        if ($no_head) { print "\n  It was added but never committed, so that is all.\n" }
+        else {
+            print "    ", code('git commit -m "Stop tracking ' . (basename($path) =~ /\A[\w.-]+\z/ ? basename($path) : 'it') . '"'), "\n";
+            print "\n  Others lose their copy when they pull this. The old versions stay in the history,\n  so if there is a password in it, change the password.\n";
+        }
+        return 1;
+    }
+    if ($n) {
+        print red('NOT IGNORED'), "  $shown\n\n";
+        print "  Git tracks " . ($is_dir ? ($n == 1 ? 'a file in it' : "$n files in it") : 'it') . ", and there is no rule that ignores it.\n";
+        my $near = nearly($path, $is_dir, $is_link, @src);
+        tell_near($near) if $near;
+        print "\n  You need ", ($near ? 'that rule' : 'a rule'), " and then ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted($path)), ".\n";
+        return 1;
+    }
+    if ($ignored) {
+        print good('IGNORED'), "  $shown\n\n";
+        print '  ', at($hit->{src}, $hit->{line}), ' says ', code($hit->{rule}), ".\n";
+        # Which folder above is already ignored?
+        my ($above, $at) = ('', '');
+        my @parts = split m{/}, $path; pop @parts;
+        for my $p (@parts) { $at .= ($at ? '/' : '') . $p; my $a = ask($at, 1, @src); if ($a && $a->{ignored}) { $above = $at; last } }
+        if ($above) {
+            print "  That rule ignores the whole folder ", bold("$above/"), ", so git does not even look into it.\n";
+            for my $s (@src) {
+                my @l = rules($s->{raw});
+                for my $i (grep { $l[$_] =~ /\A!./ } 0 .. $#l) {
+                    my $try = ask(substr($path, length $s->{base}), $is_dir, { kind => 'tree', base => '', show => '.gitignore', raw => substr($l[$i], 1) . "\n" });
+                    next unless $try && $try->{ignored};
+                    print '  ', at($s, $i + 1), ' says ', code($l[$i]), ", but that cannot help while the folder is ignored.\n";
+                }
+            }
+        }
+        if (-e $full || $is_link) {
+            print "\n  If you want it in git after all, add it once by force. Then git keeps it:\n\n    ", code('git add -f ' . quoted($path)), "\n";
+            my $r = rescue($path, $is_dir, $hit, @src);
+            if ($r) { print "\n  Or make an exception, at the end of ", bold($r->{file}), ":\n\n", map({ '    ' . code($_) . "\n" } @{ $r->{lines} }) }
+        }
+        else { print "\n  There is no such file at the moment.\n" }
+        return 0;
+    }
+    print red('NOT IGNORED'), "  $shown\n\n";
+    if ($hit) {
+        print '  ', at($hit->{src}, $hit->{line}), ' says ', code($hit->{rule}), ". The ! brings it back,\n  and the last rule that matches wins.\n\n  Remove that line, or put your rule below it.\n";
+        return 1;
+    }
+    my $near = nearly($path, $is_dir, $is_link, @src);
+    if ($near) { tell_near($near) }
+    elsif (!@src) { print "  This repository has no .gitignore yet.\n" }
+    else { print "  No rule matches it. I looked into:\n\n", map { "    $_->{show}\n" } @src }
+    print "\n  There is no such file at the moment. If it is meant to be a folder, write a / at the end.\n" unless -e $full || $is_link;
+    return 1;
+}
+
+sub tell_near {
+    my ($n) = @_;
+    if ($n->{encoding}) {
+        print '  ', at($n->{file}, $n->{line}), " would ignore it, but git cannot read that file.\n";
+        print "  It is saved as UTF-16. Windows PowerShell does that with ", code('echo ... > .gitignore'), ".\n\n  Save it as UTF-8, or in PowerShell:\n\n";
+        my $f = $n->{file}{show};
+        print '    ', code("(Get-Content $f) | Set-Content -Encoding ascii $f"), "\n";
+    }
+    elsif ($n->{misnamed}) {
+        print '  ', at($n->{misnamed}, $n->{line}), ' says ', code($n->{rule}), ", but git only reads files called ", bold('.gitignore'), ".\n\n";
+        print '    ', code('mv ' . quoted($n->{misnamed}) . ' .gitignore'), "\n";
+    }
+    else {
+        print '  ', at($n->{file}, $n->{line}), " was probably meant for this, but it does not match.\n  $n->{why}\n\n";
+        print '    now     ', red(visible($n->{old})), "\n    better  ", good($n->{new}), "\n\n  I tried that line with git, and it works.\n";
+    }
+}
+
+# ---- the whole repository ------------------------------------------------------
+
+sub survey {
+    my $found = 0;
+    my @t = split /\0/, git($TOP, undef, 'ls-files', '-z', '-ci', '--exclude-standard');
+    if (@t) {
+        $found++;
+        print red(@t == 1 ? '1 file is tracked although a rule ignores it' : scalar(@t) . ' files are tracked although a rule ignores them'), "\n\n";
+        my $max = 15;
+        print map { "    $_\n" } @t[0 .. ($#t < $max - 1 ? $#t : $max - 1)];
+        print '    and ', @t - $max, " more\n" if @t > $max;
+        print "\n  That is fine if you added them on purpose. To let go of one: ", code('git rm --cached FILE'), "\n\n";
+    }
+    my @files = grep { m{(?:\A|/)\.gitignore\z} } split /\0/, git($TOP, undef, 'ls-files', '-z', '-co');
+    my %once; @files = grep { !$once{$_}++ && -f "$TOP/$_" } @files;
+    for my $f (@files) {
+        next unless defined decoded(slurp("$TOP/$f"));
+        $found++;
+        print red("git cannot read $f"), "\n\n  It is saved as UTF-16, so none of its rules count. Save it as UTF-8.\n\n";
+    }
+    for my $w (grep { -f "$TOP/$_" } '.gitignore.txt', 'gitignore', 'gitignore.txt', '.gitignores', '.git-ignore', '.git/.gitignore') {
+        $found++;
+        print red("git does not read $w"), "\n\n  The file has to be called .gitignore.\n\n";
+    }
+    # Untracked files that a rule was probably meant for
+    my @new = split /\0/, git($TOP, undef, 'ls-files', '-z', '-o', '--exclude-standard', '--directory', '--no-empty-directory');
+    my (%told, $looked);
+    for my $p (@new) {
+        last if ++$looked > 40;
+        (my $path = $p) =~ s{/\z}{};
+        next if $path eq '' || $path =~ m{(?:\A|/)\.gitignore\z};
+        my $near = nearly($path, $p =~ m{/\z} ? 1 : 0, -l "$TOP/$path", sources($path)) or next;
+        next if $near->{encoding} || $near->{misnamed} || $told{"$near->{file}{show} $near->{line}"}++;
+        $found++;
+        print red("a rule does not reach $p"), "\n\n";
+        tell_near($near);
+        print "\n";
+    }
+    print "  I only looked at the first 40 of ", scalar(@new), " new files.\n\n" if @new > 40;
+    print good('Nothing wrong with the ignore rules here.'), "\n" unless $found;
+    print "Ask about one file with ", code('git whyignored FILE'), "\n";
+    return $found ? 1 : 0;
+}
+
+# ---- start -----------------------------------------------------------------------
+
+sub inside {
+    my ($arg) = @_;
+    my $prefix = line($HOME_DIR, undef, 'rev-parse', '--show-prefix');
+    $arg =~ tr{\\}{/} if $^O =~ /MSWin32|msys|cygwin/;
+    my $p;
+    if ($arg =~ m{\A(?:/|[A-Za-z]:/)}) {
+        # Let git say where that is: there are links, short names and /c/ or C:/
+        my $dir = $arg; my $rest = '';
+        while (!-d $dir || $rest eq '') { last unless $dir =~ s{/+([^/]*)\z}{}; $rest = $rest eq '' ? $1 : "$1/$rest" }
+        my ($pre, $bad) = git($dir eq '' ? '/' : $dir, undef, 'rev-parse', '--show-prefix');
+        fail("$arg is not in this repository") if $bad || line($dir eq '' ? '/' : $dir, undef, 'rev-parse', '--show-toplevel') ne $TOP;
+        $pre =~ s/\r?\n\z//;
+        $p = $pre . $rest;
+    }
+    else { $p = $prefix . $arg }
+    my @out;
+    for my $x (split m{/+}, $p) {
+        next if $x eq '.' || $x eq '';
+        if ($x eq '..') { fail("$arg is not in this repository") unless @out; pop @out; next }
+        push @out, $x;
+    }
+    fail('this is the repository itself. Leave the name out to check all rules') unless @out;
+    return join '/', @out;
+}
+
+sub main {
+    my @args = @_;
+    if (grep { $_ eq '-h' || $_ eq '--help' } @args) {
+        print <<"HELP";
+git whyignored FILE...   why git ignores this file, or why it does not
+git whyignored           look for mistakes in all ignore rules
+
+It only reads. Nothing in your repository is changed.
+Exit code: 0 ignored or all fine, 1 not ignored or mistakes found, 2 error
+HELP
+        return 0;
+    }
+    if (grep { $_ eq '--version' } @args) { print "whyignored $VERSION\n"; return 0 }
+    shift @args if @args && $args[0] eq '--';
+    my $below = delete $ENV{GIT_PREFIX};
+    delete @ENV{qw(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE)};
+    # An alias starts at the top of the repository. GIT_PREFIX is where the user really is.
+    if (defined $below && $below ne '' && -d $below && line($HOME_DIR, undef, 'rev-parse', '--show-prefix') eq '') { chdir $below; $HOME_DIR = getcwd() }
+    my ($top, $exit) = git($HOME_DIR, undef, 'rev-parse', '--show-toplevel');
+    fail('this folder is not in a git repository') if $exit;
+    $top =~ s/\r?\n\z//;
+    $TOP = $top;
+    $CASE = line($TOP, undef, 'config', '--type=bool', '--get', 'core.ignorecase') eq 'true' ? 'true' : 'false';
+    return survey() unless @args;
+    my ($worst, $first) = (0, 1);
+    for my $a (@args) {
+        print "\n" unless $first; $first = 0;
+        my $path = inside($a);
+        my $at = '';
+        my @parts = split m{/}, $path; pop @parts;
+        my $nested = '';
+        for my $p (@parts) { $at .= "$p/"; if (-e "$TOP/$at.git") { $nested = $at; last } }
+        if ($nested) { print red('cannot tell'), "  $path\n\n  $nested is a git repository of its own. Ask in there.\n"; $worst = 2; next }
+        my $r = explain($path);
+        $worst = $r if $r > $worst;
+    }
+    return $worst;
+}
+
+END { chdir $HOME_DIR if $HOME_DIR }     # Windows cannot delete the folder one is in
+exit main(@ARGV) unless caller;
+1;
