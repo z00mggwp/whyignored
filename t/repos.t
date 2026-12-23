@@ -55,6 +55,13 @@ our ($tool, $home, $start);
     my $run = sub { my $t = `$_[0]`; defined $t ? $t : '' };
     (my $dir = $tool) =~ s{/[^/]+\z}{};
     { local $ENV{PATH} = "$dir:$ENV{PATH}"; like($run->('git whyignored x.log'), qr/^IGNORED  a\/x\.log/, 'git whyignored, from PATH') }
+    # The commands it prints have to work from here
+    my ($out) = ask('x.log'); my ($cmd) = $out =~ /^    (git add .*)/m;
+    is($cmd, 'git add -f x.log', 'the command fits the folder'); is(system($cmd), 0, 'and it works');
+    put('../b/y.log', 'x'); ($out) = ask('../b/y.log'); ($cmd) = $out =~ /^    (git add .*)/m;
+    is($cmd, 'git add -f ../b/y.log', 'also for another folder'); is(system($cmd), 0, 'and it works');
+    ($out) = ask('x.log'); like($out, qr/    git rm --cached x\.log\n/, 'git rm too');
+    system('git rm -q --cached x.log');
     like($run->("git -c alias.why='!perl \"$tool\"' why x.log"), qr/^IGNORED  a\/x\.log/, 'as an alias');
     chdir $start;
 }

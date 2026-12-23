@@ -9,7 +9,7 @@ use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.1.1';
 my $HOME_DIR = getcwd();
 my ($TOP, $SIM, $CASE, $ROUND) = ('', '', 'false', 0);
 my $COLOUR = -t STDOUT && !defined $ENV{NO_COLOR};
@@ -256,6 +256,14 @@ sub rescue {
 # ---- one path ----------------------------------------------------------------
 
 sub quoted { my ($p) = @_; $p =~ m{\A[\w./@%+,:-]+\z} ? $p : do { (my $q = $p) =~ s/'/'\\''/g; "'$q'" } }
+# A path from the top of the repository, as seen from the folder the user is in
+sub here {
+    my ($p) = @_;
+    my @in = split m{/}, line($HOME_DIR, undef, 'rev-parse', '--show-prefix');
+    my @to = split m{/}, $p;
+    while (@in && @to > 1 && $in[0] eq $to[0]) { shift @in; shift @to }
+    return join '/', ('..') x @in, @to;
+}
 sub visible { my ($t) = @_; $t =~ s/\t/<tab>/g; $t =~ s/\A( +)/'<space>' x length $1/e; $t =~ s/( +)\z/'<space>' x length $1/e; $t }
 sub at { my ($s, $n) = @_; bold((ref $s ? $s->{show} : $s) . ($n ? " line $n" : '')) }
 
@@ -277,7 +285,7 @@ sub explain {
         print '  The rule is right: ', at($hit->{src}, $hit->{line}), ' says ', code($hit->{rule}), ".\n";
         print $is_dir ? "  But git already tracks " . ($n == 1 ? 'a file' : "$n files") . " in it, and rules only count for files it does not track yet.\n"
             : "  But git already tracks this file, and rules only count for files it does not track yet.\n";
-        print "\n  Tell git to let go. The files stay on your disk:\n\n    ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted($path)), "\n";
+        print "\n  Tell git to let go. The files stay on your disk:\n\n    ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted(here($path))), "\n";
         my (undef, $no_head) = git($TOP, undef, 'cat-file', '-e', "HEAD:$path");
         if ($no_head) { print "\n  It was added but never committed, so that is all.\n" }
         else {
@@ -291,7 +299,7 @@ sub explain {
         print "  Git tracks " . ($is_dir ? ($n == 1 ? 'a file in it' : "$n files in it") : 'it') . ", and there is no rule that ignores it.\n";
         my $near = nearly($path, $is_dir, $is_link, @src);
         tell_near($near) if $near;
-        print "\n  You need ", ($near ? 'that rule' : 'a rule'), " and then ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted($path)), ".\n";
+        print "\n  You need ", ($near ? 'that rule' : 'a rule'), " and then ", code('git rm ' . ($is_dir ? '-r ' : '') . '--cached ' . quoted(here($path))), ".\n";
         return 1;
     }
     if ($ignored) {
@@ -313,7 +321,7 @@ sub explain {
             }
         }
         if (-e $full || $is_link) {
-            print "\n  If you want it in git after all, add it once by force. Then git keeps it:\n\n    ", code('git add -f ' . quoted($path)), "\n";
+            print "\n  If you want it in git after all, add it once by force. Then git keeps it:\n\n    ", code('git add -f ' . quoted(here($path))), "\n";
             my $r = rescue($path, $is_dir, $hit, @src);
             if ($r) { print "\n  Or make an exception, at the end of ", bold($r->{file}), ":\n\n", map({ '    ' . code($_) . "\n" } @{ $r->{lines} }) }
         }
@@ -338,12 +346,12 @@ sub tell_near {
     if ($n->{encoding}) {
         print '  ', at($n->{file}, $n->{line}), " would ignore it, but git cannot read that file.\n";
         print "  It is saved as UTF-16. Windows PowerShell does that with ", code('echo ... > .gitignore'), ".\n\n  Save it as UTF-8, or in PowerShell:\n\n";
-        my $f = $n->{file}{show};
+        my $f = $n->{file}{show}; $f = here($f) if $n->{file}{kind} eq 'tree';
         print '    ', code("(Get-Content $f) | Set-Content -Encoding ascii $f"), "\n";
     }
     elsif ($n->{misnamed}) {
         print '  ', at($n->{misnamed}, $n->{line}), ' says ', code($n->{rule}), ", but git only reads files called ", bold('.gitignore'), ".\n\n";
-        print '    ', code('mv ' . quoted($n->{misnamed}) . ' .gitignore'), "\n";
+        print '    ', code('mv ' . quoted(here($n->{misnamed})) . ' ' . quoted(here('.gitignore'))), "\n";
     }
     else {
         print '  ', at($n->{file}, $n->{line}), " was probably meant for this, but it does not match.\n  $n->{why}\n\n";
