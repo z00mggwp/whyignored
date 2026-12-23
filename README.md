@@ -1,3 +1,5 @@
+> **Note:** This project is no longer actively developed. The code and releases stay available.
+
 # git whyignored
 
 Your `.gitignore` does not work? This tells you why, and what to change.
